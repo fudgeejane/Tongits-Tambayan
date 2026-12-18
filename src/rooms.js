@@ -59,6 +59,11 @@ class RoomManager {
     this.rebuyAmount = options.rebuyAmount ?? 1000;
     this.rng = options.rng || Math.random;
     this.rooms = new Map();
+    this.dispatchScheduled = options.dispatchScheduled || ((job) => {
+      if (job.type === 'bot') this.performBotAction(job.code, job.seat);
+      else if (job.type === 'turn') this.performTimedOutTurn(job.code, job.seat, job.roundId);
+      else if (job.type === 'disconnect') this.handleDisconnectTimeout(job.code, job.seat, job.sid);
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -77,6 +82,7 @@ class RoomManager {
       chips: 0,
       joinedAt: null,
       disconnectTimer: null,
+      disconnectDeadline: null,
     };
   }
 
@@ -92,6 +98,7 @@ class RoomManager {
       chips: this.initialChips,
       joinedAt: Date.now(),
       disconnectTimer: null,
+      disconnectDeadline: null,
     };
   }
 
@@ -107,6 +114,7 @@ class RoomManager {
       chips: this.initialChips,
       joinedAt: Date.now(),
       disconnectTimer: null,
+      disconnectDeadline: null,
       difficulty: difficulty || 'normal',
     };
   }
@@ -138,6 +146,7 @@ class RoomManager {
       dealerSeat: null,
       roundNumber: 0,
       botTimer: null,
+      botDeadline: null,
       turnTimer: null,
       turnTimerGeneration: 0,
       turnTimerSeat: null,
@@ -191,6 +200,7 @@ class RoomManager {
       clearTimeout(seat.disconnectTimer);
       seat.disconnectTimer = null;
     }
+    seat.disconnectDeadline = null;
   }
 
   clearBotTimer(room) {
@@ -198,6 +208,7 @@ class RoomManager {
       clearTimeout(room.botTimer);
       room.botTimer = null;
     }
+    room.botDeadline = null;
   }
 
   clearTurnTimer(room) {
@@ -366,9 +377,12 @@ class RoomManager {
     this.clearSeatTimer(seat);
     const code = room.code;
     const seatNum = seat.seat;
+    const deadline = Date.now() + this.disconnectGraceMs;
+    seat.disconnectDeadline = deadline;
     seat.disconnectTimer = setTimeout(() => {
-      this.handleDisconnectTimeout(code, seatNum, sid);
-    }, this.disconnectGraceMs);
+      seat.disconnectTimer = null;
+      this.dispatchScheduled({ type: 'disconnect', code, seat: seatNum, sid, deadline });
+    }, Math.max(0, deadline - Date.now()));
     this.emitState(room);
     this.syncLobbyIfPublicWaiting(room);
   }
@@ -383,6 +397,7 @@ class RoomManager {
     const seat = room.seats[seatNum];
     if (!seat || seat.kind !== 'human' || seat.sid !== sid || seat.connected) return;
     seat.disconnectTimer = null;
+    seat.disconnectDeadline = null;
 
     if (room.status === 'waiting') {
       // In the lobby, a player who never came back simply loses their seat.
@@ -828,10 +843,12 @@ class RoomManager {
     const jitter = this.botDelayJitterMs > 0 ? Math.floor(this.rng() * (this.botDelayJitterMs + 1)) : 0;
     const delay = Math.max(0, this.botDelayMs + jitter);
     const code = room.code;
+    const deadline = Date.now() + delay;
+    room.botDeadline = deadline;
     room.botTimer = setTimeout(() => {
       room.botTimer = null;
-      this.performBotAction(code, botSeat);
-    }, delay);
+      this.dispatchScheduled({ type: 'bot', code, seat: botSeat, deadline });
+    }, Math.max(0, deadline - Date.now()));
   }
 
   syncTurnTimer(room) {
@@ -855,11 +872,104 @@ class RoomManager {
     room.turnTimerSeat = seat;
     room.turnTimerRoundId = roundId;
     room.turnDeadline = Date.now() + this.turnTimeoutMs;
+    const deadline = room.turnDeadline;
     room.turnTimer = setTimeout(() => {
       if (room.turnTimerGeneration !== generation) return;
       room.turnTimer = null;
-      this.performTimedOutTurn(code, seat, roundId);
-    }, this.turnTimeoutMs);
+      this.dispatchScheduled({ type: 'turn', code, seat, roundId, deadline });
+    }, Math.max(0, deadline - Date.now()));
+  }
+
+  exportState() {
+    return {
+      rooms: [...this.rooms.values()].map((room) => ({
+        ...room,
+        botTimer: null,
+        turnTimer: null,
+        seats: room.seats.map((seat) => ({ ...seat, disconnectTimer: null })),
+      })),
+    };
+  }
+
+  restoreState(snapshot) {
+    this.destroy();
+    for (const savedRoom of snapshot && Array.isArray(snapshot.rooms) ? snapshot.rooms : []) {
+      const room = {
+        ...savedRoom,
+        botTimer: null,
+        turnTimer: null,
+        seats: savedRoom.seats.map((seat) => ({ ...seat, disconnectTimer: null })),
+      };
+      this.rooms.set(room.code, room);
+    }
+    this.resumeTimers();
+  }
+
+  resumeTimers() {
+    for (const room of this.rooms.values()) {
+      if (Number.isFinite(room.botDeadline) && !room.botTimer) {
+        const engine = room.engine;
+        const seat = engine && engine.phase === 'draw_response' && engine.drawChallenge
+          ? (engine.drawChallenge.pending || []).find((s) => isSeatBotControlled(room, room.seats[s]))
+          : engine && isSeatBotControlled(room, room.seats[engine.turnSeat])
+            ? engine.turnSeat
+            : null;
+        if (seat !== null && seat !== undefined) {
+          const code = room.code;
+          const deadline = room.botDeadline;
+          room.botTimer = setTimeout(() => {
+            room.botTimer = null;
+            this.dispatchScheduled({ type: 'bot', code, seat, deadline });
+          }, Math.max(0, deadline - Date.now()));
+        }
+      }
+
+      for (const seat of room.seats) {
+        if (!Number.isFinite(seat.disconnectDeadline) || seat.disconnectTimer) continue;
+        const code = room.code;
+        const seatNum = seat.seat;
+        const sid = seat.sid;
+        const deadline = seat.disconnectDeadline;
+        seat.disconnectTimer = setTimeout(() => {
+          seat.disconnectTimer = null;
+          this.dispatchScheduled({ type: 'disconnect', code, seat: seatNum, sid, deadline });
+        }, Math.max(0, deadline - Date.now()));
+      }
+
+      if (Number.isFinite(room.turnDeadline) && !room.turnTimer) {
+        const code = room.code;
+        const seat = room.turnTimerSeat;
+        const roundId = room.turnTimerRoundId;
+        const deadline = room.turnDeadline;
+        const generation = room.turnTimerGeneration;
+        room.turnTimer = setTimeout(() => {
+          if (room.turnTimerGeneration !== generation) return;
+          room.turnTimer = null;
+          this.dispatchScheduled({ type: 'turn', code, seat, roundId, deadline });
+        }, Math.max(0, deadline - Date.now()));
+      }
+    }
+  }
+
+  performScheduled(job) {
+    const room = this.rooms.get(job.code);
+    if (!room) return;
+
+    if (job.type === 'bot') {
+      if (room.botDeadline !== job.deadline) return;
+      this.clearBotTimer(room);
+      this.performBotAction(job.code, job.seat);
+    } else if (job.type === 'turn') {
+      if (room.turnDeadline !== job.deadline || room.turnTimerSeat !== job.seat ||
+          room.turnTimerRoundId !== job.roundId) return;
+      this.clearTurnTimer(room);
+      this.performTimedOutTurn(job.code, job.seat, job.roundId);
+    } else if (job.type === 'disconnect') {
+      const seat = room.seats[job.seat];
+      if (!seat || seat.disconnectDeadline !== job.deadline) return;
+      seat.disconnectTimer = null;
+      this.handleDisconnectTimeout(job.code, job.seat, job.sid);
+    }
   }
 
   performTimedOutTurn(code, seatNum, roundId) {

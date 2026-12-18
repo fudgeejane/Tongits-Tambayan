@@ -3,6 +3,7 @@
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const { randomUUID } = require('crypto');
 const { Server } = require('socket.io');
 const { RoomManager, RoomError, cleanNickname } = require('./rooms');
 const { GameError } = require('./game/engine');
@@ -15,19 +16,44 @@ function createTongitsServer(options = {}) {
   const app = express();
   app.disable('x-powered-by');
   const server = http.createServer(app);
-  const io = new Server(server, {
+  const socketOptions = {
     serveClient: true,
     pingInterval: 25000,
     pingTimeout: 20000,
     cookie: false,
-  });
+    path: options.socketPath || '/api/index/socket.io',
+  };
+  if (options.websocketOnly) socketOptions.transports = ['websocket'];
+  const io = new Server(server, socketOptions);
+  let redisReady;
+  function ensureRedis() {
+    if (!redisReady) {
+      redisReady = Promise.resolve()
+        .then(() => options.initializeRedis ? options.initializeRedis(io) : undefined)
+        .catch((err) => {
+          redisReady = null;
+          throw err;
+        });
+    }
+    return redisReady;
+  }
+  if (options.redisClient) {
+    io.use((_socket, next) => {
+      ensureRedis().then(() => next(), next);
+    });
+  }
 
   const publicDir = path.join(__dirname, '..', 'public');
   app.use('/assets', express.static(path.join(__dirname, '..', 'assets')));
   app.use(express.static(publicDir));
 
-  app.get('/health', (_req, res) => {
-    res.json({ ok: true, service: 'tongits', tables: manager.rooms.size });
+  app.get('/health', async (_req, res) => {
+    try {
+      await withSharedState(() => res.json({ ok: true, service: 'tongits', tables: manager.rooms.size }));
+    } catch (err) {
+      console.error('[health]', err);
+      if (!res.headersSent) res.status(503).json({ ok: false, error: 'Game service is unavailable.' });
+    }
   });
   // Short share links: /r/ABCD -> /?room=ABCD (the landing page opens the join panel).
   app.get('/r/:code', (req, res) => {
@@ -39,12 +65,57 @@ function createTongitsServer(options = {}) {
     res.redirect('/?room=' + encodeURIComponent(code));
   });
 
-  const manager = new RoomManager({
+  const redisClient = options.redisClient;
+  const statePrefix = options.statePrefix || 'tongits';
+  const stateKey = `${statePrefix}:rooms:v1`;
+  const lockKey = `${statePrefix}:rooms:lock:v1`;
+
+  let manager;
+  let closing = false;
+  async function withSharedState(action) {
+    if (closing) return;
+    if (!redisClient) return action();
+    await ensureRedis();
+
+    const token = randomUUID();
+    const lockDeadline = Date.now() + 7500;
+    let locked = false;
+    while (!locked && Date.now() < lockDeadline) {
+      locked = (await redisClient.set(lockKey, token, { NX: true, PX: 30000 })) === 'OK';
+      if (!locked) await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    if (!locked) throw new Error('Game state is busy. Please retry your action.');
+
+    let restored = false;
+    try {
+      const saved = await redisClient.get(stateKey);
+      manager.restoreState(saved ? JSON.parse(saved) : { rooms: [] });
+      restored = true;
+      return await action();
+    } finally {
+      try {
+        if (restored) {
+          await redisClient.set(stateKey, JSON.stringify(manager.exportState()));
+        }
+      } finally {
+        await redisClient.eval(
+          "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
+          { keys: [lockKey], arguments: [token] },
+        );
+      }
+    }
+  }
+
+  manager = new RoomManager({
     disconnectGraceMs: options.disconnectGraceMs ?? 30000,
     turnTimeoutMs: options.turnTimeoutMs ?? 60000,
     botDelayMs: options.botDelayMs ?? 900,
     botDelayJitterMs: options.botDelayJitterMs ?? 150,
     rng: options.rng,
+    dispatchScheduled: (job) => {
+      withSharedState(() => manager.performScheduled(job))
+        .catch((err) => console.error(`[scheduled:${job.type}]`, err));
+    },
     emitToSid: (sid, event, payload) => {
       io.to(`sid:${sid}`).emit(event, payload);
     },
@@ -53,8 +124,6 @@ function createTongitsServer(options = {}) {
     },
   });
 
-  const activeSocketBySid = new Map();
-
   function validSid(sid) {
     return typeof sid === 'string' && sid.length >= 6 && sid.length <= 100 && /^[A-Za-z0-9_-]+$/.test(sid);
   }
@@ -62,13 +131,17 @@ function createTongitsServer(options = {}) {
   app.post('/session/close', express.text({ type: 'text/plain', limit: '128b' }), (req, res) => {
     const sid = typeof req.body === 'string' ? req.body : '';
     if (!validSid(sid)) return res.sendStatus(400);
-    manager.leave(sid);
-    res.clearCookie('io', { path: '/' });
-    return res.sendStatus(204);
+    withSharedState(() => manager.leave(sid)).then(() => {
+      res.clearCookie('io', { path: '/' });
+      res.sendStatus(204);
+    }).catch((err) => {
+      console.error('[session:close]', err);
+      if (!res.headersSent) res.sendStatus(503);
+    });
   });
 
   io.on('connection', (socket) => {
-    socket.on('hello', (payload, ack) => {
+    socket.on('hello', async (payload, ack) => {
       const respond = typeof ack === 'function' ? ack : () => {};
       const data = payload && typeof payload === 'object' ? payload : {};
       const sid = data.sid;
@@ -77,42 +150,44 @@ function createTongitsServer(options = {}) {
         return;
       }
 
-      // Only one live socket per anonymous session: the newest tab wins.
-      const previousSocketId = activeSocketBySid.get(sid);
-      activeSocketBySid.set(sid, socket.id);
-      if (previousSocketId && previousSocketId !== socket.id) {
-        const previous = io.sockets.sockets.get(previousSocketId);
-        if (previous) {
-          previous.leave(`sid:${sid}`);
-          previous.disconnect(true);
-        }
-      }
-
       socket.data.sid = sid;
       socket.data.nickname = cleanNickname(data.nickname) || null;
-      socket.join(`sid:${sid}`);
-
-      // Reattach to an existing seat after a reload or temporary disconnect.
-      const attached = manager.attach(sid);
-      socket.emit('lobby:tables', manager.publicTables());
-      respond({
-        ok: true,
-        sid,
-        nickname: socket.data.nickname,
-        seated: attached.seated,
-        code: attached.code || null,
-      });
+      const sidRoom = `sid:${sid}`;
+      try {
+        await socket.join(sidRoom);
+        const priorSockets = await io.in(sidRoom).fetchSockets();
+        for (const previous of priorSockets) {
+          if (previous.id !== socket.id) previous.disconnect(true);
+        }
+        const { attached, tables } = await withSharedState(() => ({
+          attached: manager.attach(sid),
+          tables: manager.publicTables(),
+        }));
+        socket.emit('lobby:tables', tables);
+        respond({
+          ok: true,
+          sid,
+          nickname: socket.data.nickname,
+          seated: attached.seated,
+          code: attached.code || null,
+        });
+      } catch (err) {
+        console.error('[socket:hello]', err);
+        respond({ ok: false, error: 'Could not load your game session. Please retry.' });
+      }
     });
 
     /** Register a request handler that always answers via the Socket.IO ack callback. */
     function onRequest(event, handler) {
-      socket.on(event, (payload, ack) => {
+      socket.on(event, async (payload, ack) => {
         const respond = typeof ack === 'function' ? ack : () => {};
         try {
-          const sid = socket.data.sid;
-          if (!sid) throw new RoomError('Session not ready. Please reload the page.', 'NO_SESSION');
-          const data = payload && typeof payload === 'object' ? payload : {};
-          const result = handler(sid, data);
+          const result = await withSharedState(() => {
+            const sid = socket.data.sid;
+            if (!sid) throw new RoomError('Session not ready. Please reload the page.', 'NO_SESSION');
+            const data = payload && typeof payload === 'object' ? payload : {};
+            return handler(sid, data);
+          });
           respond({ ok: true, ...(result || {}) });
         } catch (err) {
           const known = err instanceof RoomError || err instanceof GameError;
@@ -191,17 +266,20 @@ function createTongitsServer(options = {}) {
     socket.on('disconnect', () => {
       const sid = socket.data.sid;
       if (!sid) return;
-      // Ignore sockets that were already replaced by a newer tab/session.
-      if (activeSocketBySid.get(sid) !== socket.id) return;
-      activeSocketBySid.delete(sid);
-      manager.handleDisconnect(sid);
+      io.in(`sid:${sid}`).fetchSockets().then((connectedSockets) => {
+        if (closing || connectedSockets.length > 0) return;
+        return withSharedState(() => manager.handleDisconnect(sid));
+      }).catch((err) => console.error('[socket:disconnect]', err));
     });
   });
 
   function close() {
+    closing = true;
     return new Promise((resolve) => {
-      manager.destroy();
-      io.close(() => resolve());
+      io.close(() => {
+        manager.destroy();
+        resolve();
+      });
     });
   }
 

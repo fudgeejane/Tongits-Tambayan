@@ -245,7 +245,15 @@
       setConnectionBanner('Could not load the game client. Please check your connection and reload.');
       return;
     }
-    socket = window.io({ autoConnect: true, reconnection: true, reconnectionAttempts: Infinity, reconnectionDelay: 600, reconnectionDelayMax: 3000 });
+    socket = window.io({
+      path: '/api/index/socket.io',
+      transports: ['websocket'],
+      autoConnect: true,
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 600,
+      reconnectionDelayMax: 3000,
+    });
 
     socket.on('connect', function () {
       setConnectionBanner('Connecting\u2026');

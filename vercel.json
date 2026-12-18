@@ -1,6 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "buildCommand": "npm test",
+  "fluid": true,
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "{public,assets}/**",
+      "maxDuration": 300
+    }
+  },
   "builds": [
     {
       "src": "api/index.js",

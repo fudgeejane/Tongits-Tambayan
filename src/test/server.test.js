@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createTongitsServer } = require('../server');
+const { RoomManager } = require('../rooms');
 const { cardValue } = require('../game/cards');
 const { applyAction } = require('../game/engine');
 const { openClient, emitAck, waitState, waitFor, autoPlaySimple, sleep } = require('../test-utils/client');
@@ -45,13 +46,88 @@ async function connect(srv, sid, nickname) {
   return c;
 }
 
-test('serves the primary logo and brandmark assets', async (t) => {
+function memoryRedis() {
+  const values = new Map();
+  return {
+    async get(key) {
+      return values.get(key) || null;
+    },
+    async set(key, value, options = {}) {
+      if (options.NX && values.has(key)) return null;
+      values.set(key, value);
+      return 'OK';
+    },
+    async eval(_script, { keys, arguments: args }) {
+      if (values.get(keys[0]) === args[0]) values.delete(keys[0]);
+      return 1;
+    },
+  };
+}
+
+test('serves assets and the Socket.IO client at the Vercel endpoint path', async (t) => {
   const srv = await startServer(t);
   for (const asset of ['primary-logo.png', 'brandmark.png']) {
     const response = await fetch(`${srv.url}/assets/${asset}`);
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') || '', /^image\/png/);
   }
+  const socketClient = await fetch(`${srv.url}/api/index/socket.io/socket.io.js`);
+  assert.equal(socketClient.status, 200);
+  assert.match(socketClient.headers.get('content-type') || '', /javascript/);
+});
+
+test('room snapshots preserve active game state and scheduled deadlines', (t) => {
+  const original = new RoomManager({ turnTimeoutMs: 60000, botDelayMs: 60000, botDelayJitterMs: 0 });
+  const restored = new RoomManager();
+  t.after(() => {
+    original.destroy();
+    restored.destroy();
+  });
+
+  original.createBotGame({ sid: 'snapshot-session-01', nickname: 'Ana' });
+  const saved = JSON.parse(JSON.stringify(original.exportState()));
+  restored.restoreState(saved);
+
+  assert.equal(restored.rooms.size, 1);
+  const sourceRoom = [...original.rooms.values()][0];
+  const restoredRoom = [...restored.rooms.values()][0];
+  assert.deepEqual(restoredRoom.engine, sourceRoom.engine);
+  assert.equal(restoredRoom.turnDeadline, sourceRoom.turnDeadline);
+  assert.equal(Number.isFinite(restoredRoom.turnDeadline), true);
+});
+
+test('multiple server instances reload room state from shared Redis storage', async (t) => {
+  const redisClient = memoryRedis();
+  const redisOptions = {
+    redisClient,
+    initializeRedis: async () => {},
+    botDelayMs: 60000,
+    turnTimeoutMs: 60000,
+  };
+  const firstServer = await startServer(t, redisOptions);
+  const secondServer = await startServer(t, redisOptions);
+  const ana = await connect(firstServer, 'redis-session-ana', 'Ana');
+  const ben = await connect(secondServer, 'redis-session-ben', 'Ben');
+
+  assert.equal((await emitAck(ana, 'people:create', { nickname: 'Ana' })).ok, true);
+  const roomState = await waitState(ana, (state) => state.status === 'waiting' && !!state.room);
+  assert.equal((await emitAck(ben, 'people:join', { code: roomState.room.code, nickname: 'Ben' })).ok, true);
+  const joined = await waitState(ben, (state) =>
+    state.status === 'waiting' && state.seats.filter((seat) => seat.kind === 'human').length === 2,
+  );
+  assert.deepEqual(joined.seats.filter((seat) => seat.kind === 'human').map((seat) => seat.name), ['Ana', 'Ben']);
+
+  const carla = await connect(firstServer, 'redis-session-carla', 'Carla');
+  const dan = await connect(secondServer, 'redis-session-dan', 'Dan');
+  const [botGame, peopleRoom] = await Promise.all([
+    emitAck(carla, 'bots:start', {}),
+    emitAck(dan, 'people:create', {}),
+  ]);
+  assert.equal(botGame.ok, true);
+  assert.equal(peopleRoom.ok, true);
+
+  const health = await fetch(`${firstServer.url}/health`);
+  assert.equal((await health.json()).tables, 3);
 });
 
 test('Play vs Bots: instant table, hidden opponent hands, full round, Play Again, Leave', async (t) => {

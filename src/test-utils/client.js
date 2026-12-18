@@ -9,7 +9,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * and lobby:tables payloads and lets tests await a state matching a predicate.
  */
 async function openClient(url, sid, nickname) {
-  const socket = io(url, { transports: ['websocket'], forceNew: true, reconnection: false });
+  const socket = io(url, {
+    path: '/api/index/socket.io',
+    transports: ['websocket'],
+    forceNew: true,
+    reconnection: false,
+  });
   const client = {
     socket,
     sid,
