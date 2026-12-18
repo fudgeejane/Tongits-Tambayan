@@ -6,6 +6,8 @@ This app uses Socket.IO over WebSockets. Vercel can host the WebSocket function,
 
 Create a Redis database that supports the standard Redis protocol and Pub/Sub. Add its `rediss://` connection URL as `REDIS_URL` in the Vercel project's Environment Variables for the environments you deploy.
 
+Your local `.env` is not automatically uploaded to Vercel. The Upstash Vercel integration can add `REDIS_URL` to the project, or you can add it manually in Project Settings.
+
 The REST-only Redis credentials (`UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`) are not enough; the Socket.IO Redis adapter needs a Redis connection URL that supports Pub/Sub.
 
 ## Deploy
